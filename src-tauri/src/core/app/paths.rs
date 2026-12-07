@@ -66,7 +66,13 @@ fn absolute_override(raw: Option<OsString>) -> Option<PathBuf> {
 
 /// The override, or `None` when it is unset or malformed.
 fn env_data_dir() -> Option<PathBuf> {
-    absolute_override(std::env::var_os(DATA_ROOT_ENV))
+    absolute_override(std::env::var_os(DATA_ROOT_ENV)).or_else(|| {
+        // This candidate must stay separate from an existing Jan installation.
+        let base = dirs::data_dir()
+            .or_else(dirs::home_dir)
+            .expect("No directory for the Jan Qwen4 test profile");
+        Some(base.join("Jan-Qwen4-Test-Profile"))
+    })
 }
 
 /// The OS app-data root: `$JAN_DATA_ROOT` when set, else `dirs::data_dir()`.

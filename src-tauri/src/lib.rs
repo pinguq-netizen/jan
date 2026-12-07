@@ -647,7 +647,9 @@ pub fn run() {
             ))]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
-                app.deep_link().register_all()?;
+                if app.config().identifier != "jan.qwen4.test.app" {
+                    app.deep_link().register_all()?;
+                }
             }
 
             // Initialize SQLite database for mobile platforms
