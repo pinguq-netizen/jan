@@ -1,0 +1,106 @@
+name: Validate the packaged Jan CUDA worker on Windows
+on:
+  push:
+    branches: [qwen4-native-worker-runtime]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-worker-smoke:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 47825385064
+          github-token: ${{ github.token }}
+          name: jan-qwen4-native-worker-RTX50-UNSIGNED-BUILD-ONLY
+          path: worker
+      - name: Verify the downloaded worker and Qwen3.5-4B fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content worker/manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.commit -ne '55340f31101b09f70e663b157620c46af456d9f2' -or $manifest.llama -ne 'b12973') { throw 'Wrong worker build' }
+          foreach ($file in $manifest.files) {
+            $path = Join-Path 'worker' $file.name
+            if ((Get-Item -LiteralPath $path).Length -ne $file.bytes -or (Get-FileHash -LiteralPath $path).Hash -ne $file.sha256) { throw "Worker file verification failed: $($file.name)" }
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'Jan 驗收 smoke'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $model = Join-Path $dir 'qwen35.gguf'
+          $url = 'https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf'
+          & curl.exe --fail --location --retry 3 --connect-timeout 30 --max-time 300 --output $model $url
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $model).Hash -ne '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4') { throw 'Qwen3.5 fixture failed verification' }
+          Add-Content $env:GITHUB_ENV "JAN_SMOKE_MODEL=$model"
+      - name: Exercise real worker handshake and generation (CPU fallback)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import concurrent.futures
+          import json
+          import os
+          from pathlib import Path
+          import secrets
+          import subprocess
+          import urllib.request
+
+          model = Path(os.environ['JAN_SMOKE_MODEL'])
+          preset = model.with_name('router.preset.ini')
+          preset.write_text(
+              '[*]\nfit = off\nparallel = 1\nthreads = 4\nctx-size = 2048\nn-gpu-layers = 0\n'
+              f'[qwen35]\nmodel = {model}\nload-on-startup = false\n', encoding='utf-8',
+          )
+          output = Path('worker-runtime-logs')
+          output.mkdir()
+          token = secrets.token_hex(32)
+          env = dict(os.environ, JAN_LLAMA_API_KEY=token)
+          args = [str(Path('worker/jan-llama-worker.exe').resolve()), '--preset', str(preset),
+                  '--port', '0', '--models-max', '1', '--slot-cache-mib', '0']
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          with (output / 'worker.stderr.log').open('wb') as stderr, concurrent.futures.ThreadPoolExecutor(1) as pool:
+              worker = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env)
+              try:
+                  hello = json.loads(pool.submit(worker.stdout.readline).result(timeout=30))
+                  print('Handshake:', hello)
+                  (output / 'handshake.json').write_text(json.dumps(hello), encoding='utf-8')
+                  assert 0 < hello['port'] <= 65535 and hello['pid'] == worker.pid and hello['models'] == ['qwen35'], hello
+
+                  def request(route, body=None):
+                      data = None if body is None else json.dumps(body).encode()
+                      url = f"http://127.0.0.1:{hello['port']}{route}"
+                      headers = {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}
+                      with opener.open(urllib.request.Request(url, data, headers), timeout=180) as response:
+                          return json.load(response)
+
+                  with (output / 'chat.jsonl').open('w', encoding='utf-8') as transcript:
+                      for prompt, expected in [('Reply with exactly: OK', 'OK'), ('What is 2 + 3? Reply with only the number.', '5')]:
+                          reply = request('/v1/chat/completions', {
+                              'model': 'qwen35', 'messages': [{'role': 'user', 'content': prompt}],
+                              'temperature': 0, 'max_tokens': 32, 'stream': False,
+                              'chat_template_kwargs': {'enable_thinking': False},
+                          })
+                          transcript.write(json.dumps(reply) + '\n')
+                          answer = reply['choices'][0]['message']['content']
+                          assert answer.strip().rstrip('.') == expected and reply['usage']['completion_tokens'] > 0, reply
+                          print('Answer:', answer)
+                  request('/models/unload', {'model': 'qwen35'})
+                  models = request('/v1/models')['data']
+                  assert models[0]['status']['value'] == 'unloaded', models
+                  worker.stdin.close()
+                  assert worker.wait(timeout=30) == 0, 'Worker did not exit cleanly'
+                  print('Model unloaded and worker exited cleanly.')
+                  (output / 'scope.txt').write_text(
+                      'Windows CPU fallback with the packaged CUDA worker. No physical GPU or Jan GUI exercised.\n', encoding='utf-8',
+                  )
+              finally:
+                  if worker.poll() is None:
+                      worker.kill()
+                      worker.wait()
+          PY
+      - uses: actions/upload-artifact@v4.6.2
+        if: always()
+        with:
+          name: packaged-cuda-worker-windows-cpu-smoke
+          path: worker-runtime-logs/
+          if-no-files-found: ignore
