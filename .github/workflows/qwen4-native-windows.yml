@@ -1,0 +1,83 @@
+name: Qwen4 native Windows build
+on:
+  push:
+    branches: [qwen4-native-b12973]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: qwen4-native-windows
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - name: Provision Git Bash and make
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files\Git\bin\bash.exe')) { choco install git -y --no-progress }
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\Git\cmd'
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\Git\bin'
+          Add-Content $env:GITHUB_ENV "PATH=$env:PATH;C:\Program Files\Git\usr\bin"
+          if (-not (Get-Command make -ErrorAction SilentlyContinue)) { choco install make -y --no-progress; Add-Content $env:GITHUB_PATH 'C:\ProgramData\chocolatey\bin' }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: 20
+      - name: Configure Yarn
+        shell: bash
+        run: |
+          corepack enable
+          corepack prepare yarn@4.5.3 --activate
+          yarn config set -H enableImmutableInstalls false
+      - uses: ./.github/actions/setup-engine-toolchain
+        with:
+          variant: cuda13-vulkan
+      - name: Configure isolated unsigned development build
+        shell: pwsh
+        run: |
+          $p='src-tauri/tauri.conf.json'
+          $c=Get-Content $p -Raw | ConvertFrom-Json
+          $c.productName='Jan Qwen4 Test'
+          $c.identifier='jan.qwen4.test.app'
+          $c.bundle.createUpdaterArtifacts=$false
+          $c | ConvertTo-Json -Depth 100 | Set-Content $p -Encoding utf8
+          $p='src-tauri/tauri.windows.conf.json'
+          $c=Get-Content $p -Raw | ConvertFrom-Json
+          $c.bundle.targets=@('nsis')
+          $c | ConvertTo-Json -Depth 100 | Set-Content $p -Encoding utf8
+      - name: Build native worker and desktop installer
+        shell: bash
+        run: make build
+      - name: Verify native worker starts
+        shell: bash
+        run: |
+          set -e
+          output=$(./src-tauri/resources/bin/jan-llama-worker.exe --version)
+          echo "$output"
+          grep -F b12973 <<<"$output"
+          ./src-tauri/resources/bin/jan-llama-worker.exe --list-devices
+      - name: Compile engine-gated test suites
+        shell: bash
+        run: make check-engine-tests
+      - name: Hash unsigned installers
+        shell: pwsh
+        run: |
+          $files=Get-ChildItem src-tauri/target/release/bundle/nsis -Filter *.exe
+          if (-not $files) { throw 'Installer missing' }
+          $files | Get-FileHash -Algorithm SHA256 | Format-List | Out-String | Set-Content installer-sha256.txt
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: jan-qwen4-native-UNSIGNED-BUILD-ONLY
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            installer-sha256.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4.6.2
+        if: failure()
+        with:
+          name: engine-build-log
+          path: src-tauri/target/engine-build.log
+          if-no-files-found: ignore
