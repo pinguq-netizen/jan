@@ -1,0 +1,97 @@
+name: Jan native engine strict regression
+on:
+  push:
+    branches: [qwen4-native-validation]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jan-native-strict-regression
+  cancel-in-progress: true
+jobs:
+  windows-cpu-runtime:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - name: Provision Git Bash and make
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files\Git\bin\bash.exe')) { choco install git -y --no-progress }
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\Git\cmd'
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\Git\bin'
+          Add-Content $env:GITHUB_ENV "PATH=$env:PATH;C:\Program Files\Git\usr\bin"
+          if (-not (Get-Command make -ErrorAction SilentlyContinue)) { choco install make -y --no-progress; Add-Content $env:GITHUB_PATH 'C:\ProgramData\chocolatey\bin' }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-engine-toolchain
+        with:
+          variant: cpu
+      - name: Build only native CPU worker (no GUI packaging)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p validation-evidence
+          make build-engine 2>&1 | tee validation-evidence/native-build.log
+          ./src-tauri/resources/bin/jan-llama-worker.exe --version | tee validation-evidence/version.txt
+          grep -F b12973 validation-evidence/version.txt
+          ./src-tauri/resources/bin/jan-llama-worker.exe --list-devices | tee validation-evidence/devices.txt
+      - name: Fetch and SHA256-verify real model fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir=Join-Path $env:RUNNER_TEMP 'jan-model-fixtures'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          function Fetch-Verified($url,$name,$hash) {
+            $file=Join-Path $dir $name
+            & curl.exe --fail --location --retry 4 --retry-all-errors --connect-timeout 30 --output $file $url
+            if ($LASTEXITCODE -ne 0) { throw "Model download failed: $name" }
+            $actual=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $hash) { throw "Model SHA256 mismatch: $name / $actual" }
+            $fs=[IO.File]::OpenRead($file)
+            try {
+              $head=New-Object byte[] 4
+              if ($fs.Read($head,0,4) -ne 4 -or [Text.Encoding]::ASCII.GetString($head) -ne 'GGUF') { throw "Not a GGUF: $name" }
+            } finally { $fs.Dispose() }
+            Add-Content validation-evidence/models.txt "$name $actual $((Get-Item $file).Length) bytes"
+            return $file
+          }
+          $small=Fetch-Verified 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/6dd44a1/qwen2.5-0.5b-instruct-q4_k_m.gguf' 'qwen25.gguf' '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db'
+          $q35=Fetch-Verified 'https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf' 'qwen35.gguf' '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4'
+          Add-Content $env:GITHUB_ENV "JAN_TEST_GGUF=$small"
+          Add-Content $env:GITHUB_ENV "JAN_TEST_QWEN35_GGUF=$q35"
+          Add-Content $env:GITHUB_PATH (Resolve-Path src-tauri/resources/bin).Path
+      - name: Execute native unit and runtime suites, not compile-only
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/validation-evidence"
+          test -n "$JAN_TEST_GGUF"
+          test -n "$JAN_TEST_QWEN35_GGUF"
+          cd src-tauri/plugins/tauri-plugin-llamacpp
+          run_suite() {
+            name="$1"
+            shift
+            cargo test --locked --release --features engine "$@" -- --test-threads=1 --nocapture 2>&1 | tee "$evidence/$name.log"
+            grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$evidence/$name.log"
+            if grep -Ei 'skipping: set JAN_TEST_GGUF' "$evidence/$name.log"; then exit 1; fi
+          }
+          run_suite native-unit --lib
+          run_suite backend-ops --test diag_backend_ops
+          run_suite model-smoke --test engine_smoke
+          run_suite worker-http --test worker_http
+          run_suite worker-supervision --test worker_supervision
+          run_suite qwen35-real --test qwen35_real_regression
+      - name: Record scope
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p validation-evidence
+          printf '%s\n' 'Scope: native Jan CPU worker on Windows; real Qwen2.5 0.5B and Qwen3.5 4B text fixtures.' 'Not validated: target Qwen4 35B inference, CUDA device execution, GUI, vision/video, VRAM/RAM caps, installer.' > validation-evidence/scope.txt
+      - uses: actions/upload-artifact@v4.6.2
+        if: always()
+        with:
+          name: jan-native-strict-regression-evidence
+          path: |
+            validation-evidence/
+            src-tauri/target/engine-build.log
+          if-no-files-found: error
