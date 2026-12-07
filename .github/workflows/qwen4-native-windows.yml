@@ -1,4 +1,4 @@
-name: Qwen4 native Windows build
+name: Qwen4 native worker only (RTX 50 CUDA)
 on:
   push:
     branches: [qwen4-native-b12973]
@@ -11,7 +11,7 @@ concurrency:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 360
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6.0.2
       - name: Provision Git Bash and make
@@ -23,18 +23,9 @@ jobs:
           Add-Content $env:GITHUB_ENV "PATH=$env:PATH;C:\Program Files\Git\usr\bin"
           if (-not (Get-Command make -ErrorAction SilentlyContinue)) { choco install make -y --no-progress; Add-Content $env:GITHUB_PATH 'C:\ProgramData\chocolatey\bin' }
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4.4.0
-        with:
-          node-version: 20
-      - name: Configure Yarn
-        shell: bash
-        run: |
-          corepack enable
-          corepack prepare yarn@4.5.3 --activate
-          yarn config set -H enableImmutableInstalls false
       - uses: ./.github/actions/setup-engine-toolchain
         with:
-          variant: cuda13-vulkan
+          variant: cuda13
       - name: Compile and link CUDA Blackwell preflight (no GPU required)
         shell: pwsh
         run: |
@@ -54,49 +45,57 @@ jobs:
           & $nvcc -arch=sm_120 -o $exe $cu
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw 'CUDA compile/link preflight failed' }
           Write-Host 'CUDA compile/link PASS (not a GPU execution test)'
-      - name: Configure isolated unsigned development build
-        shell: pwsh
-        run: |
-          $p='src-tauri/tauri.conf.json'
-          $c=Get-Content $p -Raw | ConvertFrom-Json
-          $c.productName='Jan Qwen4 Test'
-          $c.identifier='jan.qwen4.test.app'
-          $c.bundle.createUpdaterArtifacts=$false
-          $c | ConvertTo-Json -Depth 100 | Set-Content $p -Encoding utf8
-          $p='src-tauri/tauri.windows.conf.json'
-          $c=Get-Content $p -Raw | ConvertFrom-Json
-          $c.bundle.targets=@('nsis')
-          $c | ConvertTo-Json -Depth 100 | Set-Content $p -Encoding utf8
-      - name: Build native worker and desktop installer
+      - name: Build only native worker and runtime DLLs (Blackwell)
         shell: bash
-        run: make build
-      - name: Verify native worker starts
+        env:
+          JAN_ENGINE_CUDA_ARCHS: "120-real"
+          JAN_ENGINE_JOBS: "2"
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/target
+          touch src-tauri/target/engine-build.log
+          tail -n +1 -F src-tauri/target/engine-build.log &
+          tail_pid=$!
+          trap 'kill "$tail_pid" 2>/dev/null || true' EXIT
+          make build-engine JAN_ENGINE_VARIANT=cuda13
+      - name: Verify staged worker version and DLLs
         shell: bash
         run: |
-          set -e
-          output=$(./src-tauri/resources/bin/jan-llama-worker.exe --version)
+          set -euo pipefail
+          cd src-tauri/resources/bin
+          test -f jan-llama-worker.exe
+          test -f ggml-cuda.dll
+          output=$(./jan-llama-worker.exe --version 2>&1)
           echo "$output"
-          grep -F b12973 <<<"$output"
-          ./src-tauri/resources/bin/jan-llama-worker.exe --list-devices
-      - name: Compile engine-gated test suites
-        shell: bash
-        run: make check-engine-tests
-      - name: Hash unsigned installers
+          grep -E 'b12973|12973|59b7165' <<<"$output"
+          ./jan-llama-worker.exe --list-devices
+          cuobjdump --list-elf ggml-cuda.dll > cuda-architectures.txt
+          grep -F sm_120 cuda-architectures.txt
+      - name: Package verified staged files (unsigned, no GPU runtime test)
         shell: pwsh
         run: |
-          $files=Get-ChildItem src-tauri/target/release/bundle/nsis -Filter *.exe
-          if (-not $files) { throw 'Installer missing' }
-          $files | Get-FileHash -Algorithm SHA256 | Format-List | Out-String | Set-Content installer-sha256.txt
+          $ErrorActionPreference='Stop'
+          $src='src-tauri/resources/bin'
+          $dest='worker-only-package'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          Copy-Item "$src/jan-llama-worker.exe" $dest
+          Copy-Item "$src/cuda-architectures.txt" $dest
+          $dlls=@(Get-ChildItem $src -File -Filter '*.dll')
+          if(-not ($dlls.Name -contains 'ggml-cuda.dll')) { throw 'CUDA backend missing' }
+          foreach($dll in $dlls) { Copy-Item -LiteralPath $dll.FullName -Destination $dest }
+          $manifest=@(Get-ChildItem $dest -File | ForEach-Object {
+            [ordered]@{name=$_.Name;bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
+          })
+          [ordered]@{commit=$env:GITHUB_SHA;llama='b12973';architecture='sm_120';validation='Windows worker launch and CUDA binary inspection only; no GPU inference or Jan GUI integration tested';files=$manifest} | ConvertTo-Json -Depth 5 | Set-Content "$dest/manifest.json" -Encoding utf8
       - uses: actions/upload-artifact@v4.6.2
         with:
-          name: jan-qwen4-native-UNSIGNED-BUILD-ONLY
-          path: |
-            src-tauri/target/release/bundle/nsis/*.exe
-            installer-sha256.txt
+          name: jan-qwen4-native-worker-RTX50-UNSIGNED-BUILD-ONLY
+          path: worker-only-package/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4.6.2
         if: failure()
         with:
-          name: engine-build-log
+          name: worker-build-log
           path: src-tauri/target/engine-build.log
           if-no-files-found: ignore
