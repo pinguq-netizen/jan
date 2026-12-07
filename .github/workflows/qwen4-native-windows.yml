@@ -12,6 +12,8 @@ jobs:
   build:
     runs-on: windows-2022
     timeout-minutes: 120
+    env:
+      JAN_ENGINE_VULKAN_FALLBACK: "0"
     steps:
       - uses: actions/checkout@v6.0.2
       - name: Provision Git Bash and make
@@ -58,7 +60,7 @@ jobs:
           tail -n +1 -F src-tauri/target/engine-build.log &
           tail_pid=$!
           trap 'kill "$tail_pid" 2>/dev/null || true' EXIT
-          make build-engine JAN_ENGINE_VARIANT=cuda13
+          make build-engine JAN_ENGINE_VARIANT=cuda13 JAN_ENGINE_VULKAN_FALLBACK=0
       - name: Verify staged worker version and DLLs
         shell: bash
         run: |
