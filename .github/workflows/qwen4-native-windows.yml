@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v6.0.2
@@ -35,6 +35,25 @@ jobs:
       - uses: ./.github/actions/setup-engine-toolchain
         with:
           variant: cuda13-vulkan
+      - name: Compile and link CUDA Blackwell preflight (no GPU required)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "MSVC: $env:VCToolsVersion"
+          if ($env:VisualStudioVersion -notlike '17.*') { throw "Expected VS 2022; got $env:VisualStudioVersion" }
+          $nvcc = (Get-Command nvcc.exe -ErrorAction Stop).Source
+          & $nvcc --version
+          if ($LASTEXITCODE -ne 0) { throw 'nvcc version failed' }
+          $cu=Join-Path $env:RUNNER_TEMP 'jan-cuda-preflight.cu'
+          $exe=Join-Path $env:RUNNER_TEMP 'jan-cuda-preflight.exe'
+          @'
+          #include <cuda_runtime.h>
+          __global__ void probe() {}
+          int main() { probe<<<1,1>>>(); return (int)cudaDeviceSynchronize(); }
+          '@ | Set-Content -LiteralPath $cu -Encoding ascii
+          & $nvcc -arch=sm_120 -o $exe $cu
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw 'CUDA compile/link preflight failed' }
+          Write-Host 'CUDA compile/link PASS (not a GPU execution test)'
       - name: Configure isolated unsigned development build
         shell: pwsh
         run: |
