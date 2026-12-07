@@ -1,0 +1,111 @@
+name: Jan Qwen4 isolated Windows CUDA desktop candidate
+on:
+  push:
+    branches: [qwen4-native-desktop-candidate]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: qwen4-native-desktop-candidate
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      JAN_ENGINE_VARIANT: cuda13
+      JAN_ENGINE_VULKAN_FALLBACK: '0'
+      JAN_ENGINE_CUDA_ARCHS: 120-real
+      JAN_ENGINE_JOBS: '2'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - name: Provision Git Bash and make
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files\Git\bin\bash.exe')) { choco install git -y --no-progress }
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\Git\cmd'
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\Git\bin'
+          Add-Content $env:GITHUB_ENV "PATH=$env:PATH;C:\Program Files\Git\usr\bin"
+          if (-not (Get-Command make -ErrorAction SilentlyContinue)) { choco install make -y --no-progress; Add-Content $env:GITHUB_PATH 'C:\ProgramData\chocolatey\bin' }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: 20
+      - name: Configure Yarn
+        shell: bash
+        run: |
+          corepack enable
+          corepack prepare yarn@4.5.3 --activate
+          yarn config set -H enableImmutableInstalls false
+      - uses: ./.github/actions/setup-engine-toolchain
+        with:
+          variant: cuda13
+      - name: Compile and link CUDA Blackwell preflight (no GPU required)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "MSVC: $env:VCToolsVersion"
+          if ($env:VisualStudioVersion -notlike '17.*') { throw "Expected VS 2022; got $env:VisualStudioVersion" }
+          $nvcc = (Get-Command nvcc.exe -ErrorAction Stop).Source
+          & $nvcc --version
+          if ($LASTEXITCODE -ne 0) { throw 'nvcc version failed' }
+          $cu=Join-Path $env:RUNNER_TEMP 'jan-cuda-preflight.cu'
+          $exe=Join-Path $env:RUNNER_TEMP 'jan-cuda-preflight.exe'
+          @'
+          #include <cuda_runtime.h>
+          #include <nvml.h>
+          __global__ void probe() {}
+          int main() { probe<<<1,1>>>(); return (int)cudaDeviceSynchronize(); }
+          '@ | Set-Content -LiteralPath $cu -Encoding ascii
+          & $nvcc -arch=sm_120 -o $exe $cu
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw 'CUDA compile/link preflight failed' }
+          Write-Host 'CUDA compile/link PASS (not a GPU execution test)'
+      - name: Configure isolated unsigned development build
+        shell: pwsh
+        run: |
+          $p='src-tauri/tauri.conf.json'
+          $c=Get-Content $p -Raw | ConvertFrom-Json
+          $c.productName='Jan Qwen4 Test'
+          $c.identifier='jan.qwen4.test.app'
+          $c.mainBinaryName='Jan-Qwen4-Test'
+          $c.plugins.updater.endpoints=@()
+          $c.bundle.createUpdaterArtifacts=$false
+          $c | ConvertTo-Json -Depth 100 | Set-Content $p -Encoding utf8
+          $p='src-tauri/tauri.windows.conf.json'
+          $c=Get-Content $p -Raw | ConvertFrom-Json
+          $c.bundle.targets=@('nsis')
+          $c | ConvertTo-Json -Depth 100 | Set-Content $p -Encoding utf8
+      - name: Build native worker and desktop installer
+        shell: bash
+        run: make build JAN_ENGINE_VARIANT=cuda13 JAN_ENGINE_VULKAN_FALLBACK=0
+      - name: Verify native worker starts
+        shell: bash
+        run: |
+          set -e
+          output=$(./src-tauri/resources/bin/jan-llama-worker.exe --version 2>&1)
+          echo "$output"
+          grep -F b12973 <<<"$output"
+          ./src-tauri/resources/bin/jan-llama-worker.exe --list-devices
+          cuobjdump --list-elf src-tauri/resources/bin/ggml-cuda.dll > cuda-architectures.txt
+          grep -F sm_120 cuda-architectures.txt
+      - name: Hash unsigned installers
+        shell: pwsh
+        run: |
+          $files=Get-ChildItem src-tauri/target/release/bundle/nsis -Filter *.exe
+          if (-not $files) { throw 'Installer missing' }
+          $files | Get-FileHash -Algorithm SHA256 | Format-List | Out-String | Set-Content installer-sha256.txt
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: jan-qwen4-desktop-UNSIGNED-BUILD-ONLY
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            installer-sha256.txt
+            cuda-architectures.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4.6.2
+        if: failure()
+        with:
+          name: engine-build-log
+          path: src-tauri/target/engine-build.log
+          if-no-files-found: ignore
