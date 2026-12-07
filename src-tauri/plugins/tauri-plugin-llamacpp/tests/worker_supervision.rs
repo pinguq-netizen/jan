@@ -175,10 +175,33 @@ fn pid_alive(pid: u32) -> bool {
     !matches!(rest.split_whitespace().next(), Some("Z") | None)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            let error = GetLastError();
+            // ERROR_INVALID_PARAMETER is returned for a PID that no longer exists.
+            // Do not mistake permission or other OS failures for process exit.
+            assert_eq!(error, 87, "OpenProcess({pid}) failed: {error}");
+            return false;
+        }
+        let mut code = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        let error = if ok == 0 { GetLastError() } else { 0 };
+        CloseHandle(handle);
+        assert_ne!(ok, 0, "GetExitCodeProcess({pid}) failed: {error}");
+        code == 259 // STILL_ACTIVE
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn pid_alive(_pid: u32) -> bool {
-    // No cheap /proc equivalent; the assertion is Unix-only.
-    false
+    panic!("process liveness verification is not implemented on this platform");
 }
 
 /// Shutdown is signalled by closing the worker's stdin, so it must behave the
