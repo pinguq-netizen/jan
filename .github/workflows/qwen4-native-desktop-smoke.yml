@@ -1,0 +1,50 @@
+name: Launch the isolated Jan desktop candidate on Windows
+on:
+  push:
+    branches: [qwen4-native-desktop-smoke]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-desktop-launch:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 47826140619
+          github-token: ${{ github.token }}
+          name: jan-qwen4-desktop-UNSIGNED-BUILD-ONLY
+          path: candidate
+      - name: Install and open the isolated Windows desktop app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installers = @(Get-ChildItem candidate -Recurse -File -Filter *.exe)
+          if ($installers.Count -ne 1) { throw 'Expected one NSIS installer' }
+          $dest = Join-Path $env:RUNNER_TEMP 'jan-qwen4-desktop-smoke'
+          $install = Start-Process $installers[0].FullName -ArgumentList "/S /D=$dest" -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "NSIS failed with exit code $($install.ExitCode)" }
+          $binary = Join-Path $dest 'Jan-Qwen4-Test.exe'
+          $prodDir = Join-Path $env:APPDATA 'Jan'
+          $prodSettings = Join-Path $prodDir 'settings.json'
+          if (Test-Path -LiteralPath $prodSettings) { throw 'Expected a fresh runner profile' }
+          New-Item -ItemType Directory -Path $prodDir -Force | Out-Null
+          '{"desktop_ci_marker":true}' | Set-Content -LiteralPath $prodSettings -Encoding utf8
+          $sentinel = (Get-FileHash -LiteralPath $prodSettings).Hash
+          $app = Start-Process -FilePath $binary -PassThru
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(75)
+            do {
+              $app.Refresh()
+              if ($app.HasExited) { throw "Desktop app exited at startup: $($app.ExitCode)" }
+              if ($app.MainWindowHandle -ne [IntPtr]::Zero) { break }
+              Start-Sleep -Milliseconds 500
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if ($app.MainWindowHandle -eq [IntPtr]::Zero) { throw 'No desktop window opened' }
+            if ((Get-FileHash -LiteralPath $prodSettings).Hash -ne $sentinel) { throw 'Candidate overwrote the original Jan settings' }
+            Write-Host "Opened the Jan desktop window on Windows. PID $($app.Id)"
+            Write-Host 'The original Jan settings sentinel is unchanged.'
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -Id $app.Id }
+          }
